@@ -1,0 +1,335 @@
+# Score Sync Redesign — Design Document
+
+**Status:** Proposal
+**Replaces:** the multi-workflow pipeline described in [`AUTO_SCORE_PIPELINE.md`](AUTO_SCORE_PIPELINE.md)
+
+## Summary
+
+Replace the five score-pipeline workflows (schedule watcher, dynamic-cron score poller, Sunday reconciliation, daily fallback, season lifecycle) with **one workflow** and **one sync script**.
+
+On show nights, a single long-running job polls `rmpa.org/scores` every 2–3 minutes from the first retreat until the final recap is imported. Every other day during the season, one short run catches late posts and corrections. Nothing rewrites workflow files, nothing enables or disables workflows, and there is no committed poll state.
+
+Because the repository is **public**, GitHub-hosted runner minutes are free. The old design's main constraint (minimise billable minutes) no longer applies, so we can trade runner time for simplicity and responsiveness.
+
+---
+
+## Why change it
+
+### Audit findings (2026 season)
+
+The pipeline went live on April 2, 2026, so it ran against one real show night (State Finals, April 4) plus four weeks of daily checks.
+
+#### 1. Scheduled runs were late or missing
+
+GitHub Actions cron is best-effort. Observed start times compared with the schedule:
+
+| Workflow | Scheduled (MT) | Actual start |
+|---|---|---|
+| Schedule Watcher | 2:00 PM | 35–55 min late |
+| Sunday Reconciliation | 12:00 PM | 28–36 min late |
+| Score Fallback | 12:00 PM | 61–108 min late |
+| Score Poller (Finals, retreat 8:07 PM) | every 5 min from 8:07 PM | **none of the slots before 8:26 PM fired**; the import came from a manual `workflow_dispatch` at 8:26 PM. One stray scheduled run fired at 11:57 PM, after its window had been removed. |
+
+A design that depends on a precise cron slot firing within minutes of a retreat cannot meet the responsiveness goal on GitHub Actions.
+
+#### 2. Every show is re-imported every day
+
+`pollScores.ts`, `fallback.ts` and `reconcile.ts` look up the stored hash by `sourceUrl`, but they call `src/import.ts` **without `--source-url`**. `season.json` therefore never stores a URL, every lookup misses, and every recap is treated as `new`. Each run re-imports the whole season and bumps `lastImportedUtc`, which produced a no-op data PR (and a Cloudflare deploy) every weekday — #142 through #162.
+
+#### 3. Failures never reach anyone
+
+`reportIssue.ts` exports `reportFailure()`, but nothing calls it. All three CLIs print the formatted issue body to the job log and continue. Validation failures and "scores not posted" timeouts are invisible unless someone reads the logs.
+
+#### 4. The poller does not match recaps to retreats
+
+- Any new or changed recap marks **every** pending retreat as imported, whichever show it belongs to.
+- Once bug 2 is fixed, any *unchanged* older recap also marks every pending retreat as imported, which would stop polling before tonight's recap appears.
+- The validation-failure path compares `retreat.date` (`"2026-04-04"`) with `entry.date.split(',')[0]` (`"April"`), which never matches.
+
+#### 5. Scheduled workflows go dormant off-season
+
+In a public repository, GitHub disables scheduled workflows after 60 days with no repository activity. `weekly-report.yml` is already in `disabled_inactivity`. The design relies on `season-lifecycle.yml` firing on January 25 after a quiet off-season, which this rule can prevent. The April 30, 2026 lifecycle run also failed (logs have expired; the likely cause is `gh workflow disable` erroring on the poller, which had already disabled itself), and the season workflows were disabled by hand.
+
+#### 6. Docs and code disagree
+
+| Doc says | Code does |
+|---|---|
+| Fallback re-checks the last 7 days; reconciliation re-checks this weekend | Both re-check every recap for the season. The two CLIs are near-identical copies. |
+| Failures open a GitHub issue | Failures are only logged (finding 3). |
+| Gate 6 runs the test suite and build | No pipeline workflow runs tests or the build. |
+| Data is committed directly to `main` | Each workflow opens a PR and squash-merges it with `PIPELINE_PAT`. |
+| `commit.ts` handles git operations | `commit.ts` is unused; the git steps are inline shell in four workflows. |
+
+### Complexity being carried
+
+- 5 workflow files, 4 of which repeat the same checkout / install / commit-PR-merge block.
+- A workflow (`score-poller.yml`) whose `on.schedule` block is rewritten at runtime by two other processes, using marker comments and a three-entry cron split per retreat (`pollerCron.ts`, 173 lines plus 395 lines of tests).
+- Committed runtime state (`data/poll-state.json`) that must be reset each season.
+- A PAT that needs `actions: write` and `workflows: write` on top of `contents: write`.
+
+---
+
+## Goals
+
+1. **Responsive:** new or changed scores are live within about 5 minutes of being posted on show nights.
+2. **Cheap:** $0 while the repo is public; still reasonable if it ever goes private.
+3. **Simple:** one workflow, one entry-point script, no self-modifying workflows, no committed runtime state.
+4. **Correct and quiet:** commit only when data actually changes; open an issue when something needs a human.
+
+## Non-goals
+
+- Sub-minute latency. Two to three minutes is enough for this audience.
+- A backend or always-on service (ruled out by `CLAUDE.md`). See [Alternatives](#alternatives-considered).
+
+---
+
+## Design
+
+### Overview
+
+```
+score-sync.yml  (one workflow, static crons, months 2–4 only)
+│
+├─ Show-night triggers (Fri + Sat, 3 per day)
+│    └─ sync.ts --session
+│         ├─ No show today → one sync pass, exit
+│         └─ Show today → wait for window, loop sync every 2–3 min, exit when done
+│
+├─ Daily trigger (every day)
+│    └─ sync.ts           → one sync pass, exit
+│
+└─ Monthly keepalive (year-round)
+     └─ re-enable this workflow via API so it is never disabled for inactivity
+```
+
+### Workflow: `.github/workflows/score-sync.yml`
+
+```yaml
+name: 'Pipeline: Score Sync'
+
+on:
+  schedule:
+    # Show-night sessions, Fri + Sat, Feb–Apr. Off-the-hour minutes reduce
+    # GitHub's top-of-hour scheduling delay.
+    - cron: '47 11,15,18 * 2-4 5,6'
+      timezone: America/Denver
+    # Daily catch-up for late posts and corrections, Feb–Apr.
+    - cron: '23 12 * 2-4 *'
+      timezone: America/Denver
+    # Keepalive, year-round: 1st of each month.
+    - cron: '11 9 1 * *'
+      timezone: America/Denver
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [once, session]
+        default: once
+
+concurrency:
+  group: score-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.event.schedule != '11 9 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          token: ${{ secrets.PIPELINE_PAT }}
+      - uses: actions/setup-node@v5
+        with: { node-version: '24', cache: npm }
+      - run: npm ci
+      - run: npx tsx src/pipeline/cli/sync.ts ${{ (github.event.schedule == '47 11,15,18 * 2-4 5,6' || inputs.mode == 'session') && '--session' || '' }}
+        env:
+          GH_TOKEN: ${{ secrets.PIPELINE_PAT }}
+          PIPELINE_ISSUE_ASSIGNEE: ${{ secrets.PIPELINE_ISSUE_ASSIGNEE }}
+
+  keepalive:
+    if: github.event.schedule == '11 9 1 * *'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/score-sync.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}
+```
+
+Notes:
+
+- **Season gating is the cron month field (`2-4`).** No lifecycle workflow, no enable/disable, no issue to remind anyone. To extend the season (e.g. a May makeup show), use `workflow_dispatch` or widen the month range.
+- **`concurrency` with `cancel-in-progress: false`** means a later show-night trigger waits for a running session instead of overlapping it. GitHub keeps at most one pending run per group, so triggers can't pile up.
+- **The keepalive job** calls the workflow-enable API on itself, which resets the 60-day inactivity timer without a commit. It uses `GITHUB_TOKEN` with `actions: write`, not the PAT.
+
+### Script: `src/pipeline/cli/sync.ts`
+
+One entry point replaces `pollScores.ts`, `fallback.ts`, `reconcile.ts` and `watchSchedule.ts`.
+
+#### Sync pass (shared by every mode)
+
+```
+syncOnce(year):
+  entries ← parseScorePage(fetch rmpa.org/scores) filtered to year
+  season  ← read public/data/<year>/season.json
+  changed ← []
+  for entry in entries:
+    html ← fetch entry.recapUrl          (on error: log, record, continue)
+    hash ← hashContent(html)
+    known ← season show with sourceUrl == entry.recapUrl
+    if known and known.sourceHash == hash: continue        # unchanged, touch nothing
+    show ← parseRecapHtml(html, year)
+    result ← validateShowData(show, year, season)
+    if not result.passed:
+      reportFailure(...)  (deduplicated, see below); continue
+    write data/scores/<year>/<YYYY-MM-DD>_<Event_Name>.html
+    run import.ts <file> --year <year> --source-url <entry.recapUrl>
+    changed.push(entry)
+  if changed is not empty: publish(changed)
+  return changed
+```
+
+Changes from today:
+
+- **`--source-url` is always passed**, so the hash lookup works and unchanged shows are skipped (fixes finding 2).
+- **Unchanged shows are not touched.** `lastImportedUtc` only changes when the data changes, so a quiet day produces no commit, PR or deploy.
+- **Failures call `reportFailure()`** (fixes finding 3). Before filing, search open issues with the `score-pipeline` label for the same title, and skip if one exists, so a session that sees the same broken recap 60 times files one issue.
+- **HTML filenames use the historical `YYYY-MM-DD_Event_Name.html` format.** Today the pipeline writes `april-4-2026_…`, which doesn't match `data/scores/` naming or `backfillHashes.ts`.
+
+#### Session mode (`--session`, show nights)
+
+```
+session():
+  today ← current date in America/Denver
+  event ← today's event from rmpa.org/competitions (parseCompetitionsPage)
+  if no event today:
+    syncOnce(); exit
+
+  retreats ← parseScheduleRetreats(event schedule), converted to UTC
+  if retreats found:
+    windowStart ← first retreat − 15 min
+    windowEnd   ← final retreat + 3 h
+  else:
+    windowStart ← 4:00 PM MT; windowEnd ← 11:30 PM MT     # schedule missing or unparseable
+
+  if windowStart > now + 90 min: exit      # a later trigger will cover it
+  sleep until windowStart
+
+  loop every 150 s until (now ≥ windowEnd) or (runtime ≥ 5 h 40 m):
+    changed ← syncOnce()
+    if a recap dated today was imported after the final retreat:
+      keep polling for a 20 min cool-down (quick corrections), then exit
+    every 30 min: re-read the schedule; move windowEnd later if the retreat moved
+
+  if windowEnd reached and no recap dated today was imported:
+    reportFailure("Scores not posted within 3 hours of retreat")
+```
+
+- **Recaps are matched to tonight's show by date** (the `rmpa.org/scores` entry date versus today in America/Denver), not by "any recap changed" (fixes finding 4).
+- **All state lives in memory for the session.** Long-lived state is `season.json` (URL plus hash per show), which is already committed with the data. `data/poll-state.json` goes away.
+- **Split-retreat shows need no special case.** The partial recap is imported when it appears; the final recap is a hash change on the same URL and is re-imported.
+- **Re-reading the schedule** replaces the Thursday/Friday/Saturday watcher runs for catching weather delays.
+
+#### Trigger timing
+
+Three show-night triggers (11:47 AM, 3:47 PM, 6:47 PM MT) cover the observed retreat range (12:45 PM Regional A to 8:07 PM finals), even if each fires up to an hour late:
+
+- **Early Regional A retreat (12:45–1:45 PM):** the 11:47 trigger opens a session; the run limit ends it mid-evening, and the 3:47 or 6:47 trigger continues through the final retreat.
+- **Typical show (final retreat 5–7 PM):** the 11:47 trigger exits at once (window more than 90 min away); the 3:47 trigger sleeps until the window and polls through the evening.
+- **Late finals (8:07 PM retreat):** the 6:47 trigger covers it, finishing by about 11:30 PM.
+
+A session limits itself to 5 h 40 m, under GitHub's 6-hour job limit. `timeout-minutes: 350` is the hard stop.
+
+### Publishing changes
+
+`publish(changed)` moves the commit-PR-merge block, repeated in four workflows today, into TypeScript (replacing the unused `commit.ts`):
+
+1. Create branch `chore/score-sync-<timestamp>`, stage `public/data/`, `data/scores/`, and `public/data/ensembles.json`.
+2. Commit with the add/update message format from `AUTO_SCORE_PIPELINE.md` (event names, source URL, old → new hash).
+3. Push, open the PR, `gh pr merge --squash --delete-branch` (as today).
+4. `git checkout main && git pull --ff-only`, so the next loop iteration starts from the merged state.
+
+Using `execFileSync` with argument arrays, as today, keeps third-party strings out of the shell.
+
+`PIPELINE_PAT` then needs **`contents: write` and `pull-requests: write` only**. The `actions` and `workflows` permissions can be removed.
+
+### Validation
+
+Gates 1–5, 7 and 8 stay as they are in `validate.ts`. Gate 6 (tests and build) is dropped from the docs rather than added to the loop: Cloudflare Pages already builds every merge to `main`, and a full test run every 150 seconds would slow polling for no new safety.
+
+---
+
+## Cost
+
+| | Runner time per season (est.) | Cost (public repo) | Cost if private |
+|---|---|---|---|
+| Show-night sessions (~10 nights × ~6 h) | ~3,600 min | $0 | Mostly covered by the free tier (2,000 min/month), spread over Feb–Apr |
+| Non-show Fri/Sat triggers (~16 days × 3 × ~1 min) | ~50 min | $0 | negligible |
+| Daily catch-up (~89 days × ~1 min) | ~90 min | $0 | negligible |
+| Keepalive (12 × ~10 s, billed 1 min) | 12 min | $0 | negligible |
+| **Total** | **~3,750 min** | **$0** | ~1,250 min/month in season |
+
+The old design estimated ~330 billed minutes per season. The new one uses about 10× more runner time, all of it free while the repo is public. If the repo ever goes private, the poll interval and the window length are the two knobs to turn.
+
+---
+
+## What gets deleted
+
+| Removed | Replaced by |
+|---|---|
+| `.github/workflows/schedule-watcher.yml` | session mode reads the schedule itself |
+| `.github/workflows/score-poller.yml` | session mode |
+| `.github/workflows/sunday-reconciliation.yml` | daily catch-up |
+| `.github/workflows/score-fallback.yml` | daily catch-up |
+| `.github/workflows/season-lifecycle.yml` | cron month field + keepalive |
+| `src/pipeline/pollerCron.ts` + tests | — |
+| `src/pipeline/pollState.ts` + tests, `data/poll-state.json` | in-memory session state; `season.json` |
+| `src/pipeline/cli/pollScores.ts`, `fallback.ts`, `reconcile.ts`, `watchSchedule.ts` | `src/pipeline/cli/sync.ts` |
+| `src/pipeline/commit.ts` (unused) | `src/pipeline/publish.ts` |
+
+Kept: `scrapeScores.ts`, `scrapeSchedule.ts`, `contentHash.ts`, `validate.ts`, `reportIssue.ts`, `urlValidation.ts`, `import.ts`.
+
+New pure logic gets unit tests: the session window calculation (retreats → start/end, fallback window, the 90-minute early exit), recap-to-show date matching, and the "changed vs unchanged" decision.
+
+---
+
+## Migration
+
+1. **Backfill `sourceUrl`** into `public/data/2026/season.json` (extend `backfillHashes.ts` to match `rmpa.org/scores` entries by date). Without it, the first sync re-imports every 2026 show once — harmless, but noisy.
+2. **Land `sync.ts`, `publish.ts` and `score-sync.yml`** in one PR. Test with `workflow_dispatch` (`mode: once`, then `mode: session`) against the 2026 data, which should report no changes.
+3. **Delete the old workflows and modules** in the same PR, or a follow-up once a dispatch run has passed.
+4. **Update docs:** rewrite `AUTO_SCORE_PIPELINE.md` to describe this design (or replace it with this file), update `src/pipeline/README.md` and `docs/ARCHITECTURE.md`.
+5. **Narrow `PIPELINE_PAT`** to `contents` and `pull-requests` (manual step for the repo owner).
+
+The first real test is the first show night of the 2027 season. A dry run on a February 2027 Friday with `mode: session` would exercise the schedule parsing before then.
+
+---
+
+## Alternatives considered
+
+### Keep dynamic cron, fix the bugs
+
+Fixes findings 2–4 but not finding 1: the polling slots still depend on GitHub firing a cron within minutes, which didn't happen on the one night it was tested. Keeps all of the self-modifying workflow machinery.
+
+### Static frequent cron (`*/5` on show nights), one short run each
+
+Simpler than today and still free, but each run is subject to the same scheduling delays and drops. A long-running session needs only one trigger to land, and late triggers are harmless.
+
+### External scheduler (Cloudflare Worker cron)
+
+The site already deploys on Cloudflare. A Worker cron fires to the minute, could fetch `rmpa.org/scores` every 2 minutes, and send a `repository_dispatch` only when the page changes. This gives the best latency and the fewest GitHub runs, but adds a second platform, a GitHub token stored in Cloudflare, and code that lives outside this repo's test and deploy flow. It moves toward the backend that `CLAUDE.md` rules out. Worth revisiting only if 2–3 minutes isn't fast enough.
+
+---
+
+## Open questions
+
+| Question | Proposal |
+|---|---|
+| Is a 150-second poll of `rmpa.org/scores` acceptable to RMPA? | Fetch one page per poll with a descriptive User-Agent, and only fetch recap pages for entries dated within the last 7 days during sessions. |
+| Should sessions also run on Thursdays or Sundays? | No shows on those days in 2015–2026. The daily catch-up covers any outlier. |
+| Should data still go through PR + auto-merge? | Yes, for now. A ruleset bypass for a GitHub App would allow direct pushes, but the PR trail is useful and costs about 20 seconds per import. |
