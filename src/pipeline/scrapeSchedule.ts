@@ -1,4 +1,5 @@
 import { load } from 'cheerio'
+import { parseLongDate } from './time'
 import { isCompetitionSuiteUrl } from './urlValidation'
 
 // ---------------------------------------------------------------------------
@@ -28,7 +29,7 @@ type CompetitionEvent = {
  * The first contains `<small><em>MM/DD/YY Day</em></small>` and an `<a>` with the venue.
  * The second contains resource links including "Schedule" pointing to competitionsuite.
  */
-function parseCompetitionsPage(html: string): Array<CompetitionEvent> {
+function parseLegacyCompetitionsPage(html: string): Array<CompetitionEvent> {
   const $ = load(html)
   const events: Array<CompetitionEvent> = []
 
@@ -56,6 +57,58 @@ function parseCompetitionsPage(html: string): Array<CompetitionEvent> {
   })
 
   return events
+}
+
+const LONG_DATE = /^[A-Z][a-z]+\.? \d{1,2}, \d{4}$/
+
+/**
+ * Parse the Wix `rmpa.org/competition` page (site rebuilt in 2026).
+ *
+ * Each event is a run of rich-text blocks — a label ("Competition 1"), a
+ * venue heading, a long date ("February 13, 2027") — followed by buttons
+ * (Schedule, Logistics, …). Blocks are read in document order. Only entries
+ * with a Schedule control count as RMPA shows: other listed events (e.g. the
+ * WGI Denver Regional) have none, and treating them as shows would file
+ * false "Scores not posted" issues. The Schedule control is a plain button
+ * until RMPA attaches a link; the link is used once it is a CompetitionSuite URL.
+ */
+function parseWixCompetitionsPage(html: string): Array<CompetitionEvent> {
+  const $ = load(html)
+  const events: Array<CompetitionEvent> = []
+  let lastText = ''
+  let pending: { date: string; eventName: string; hasSchedule: boolean; scheduleUrl: string | null } | null = null
+
+  const flush = (): void => {
+    if (pending?.hasSchedule) events.push({ date: pending.date, eventName: pending.eventName, scheduleUrl: pending.scheduleUrl })
+    pending = null
+  }
+
+  $('.wixui-rich-text, [aria-label="Schedule"]').each((_i, el) => {
+    const node = $(el)
+    if (node.attr('aria-label') === 'Schedule') {
+      if (!pending) return
+      pending.hasSchedule = true
+      const href = node.attr('href') ?? node.closest('a[href]').attr('href') ?? null
+      if (href && isCompetitionSuiteUrl(href)) pending.scheduleUrl = href
+      return
+    }
+    const text = node.text().replace(/\s+/g, ' ').trim()
+    const date = LONG_DATE.test(text) ? parseLongDate(text) : null
+    if (date) {
+      flush()
+      pending = { date, eventName: lastText || 'Unknown', hasSchedule: false, scheduleUrl: null }
+    } else if (text) {
+      lastText = text
+    }
+  })
+  flush()
+  return events
+}
+
+/** Reads either the current Wix page or the pre-2026 page layout. */
+function parseCompetitionsPage(html: string): Array<CompetitionEvent> {
+  const legacy = parseLegacyCompetitionsPage(html)
+  return legacy.length > 0 ? legacy : parseWixCompetitionsPage(html)
 }
 
 function parseShortDate(text: string): string {

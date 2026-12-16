@@ -302,6 +302,15 @@ describe('session', () => {
     expect(h.issues[0].errors[0]).toContain('no retreat times')
   })
 
+  it('should use the fallback window when the competitions page lists nothing for the season', async () => {
+    const h = showNight(denverLocalToUtc(showDay, 18, 47))
+    // A layout the parser doesn't recognise: a show night must not be skipped.
+    h.deps.site = { ...h.deps.site, fetchCompetitionsPage: async () => '<html><body><p>New site coming soon</p></body></html>' }
+    const report = await runSession(h.deps)
+    expect(report.window?.source).toBe('fallback')
+    expect(h.logs.some((l) => l.includes('lists no 2026 events'))).toBe(true)
+  })
+
   it('should use the fallback window when the schedule page can\'t be read', async () => {
     const h = showNight(denverLocalToUtc(showDay, 15, 47))
     h.spec.events[0].schedulePublishedAt = new Date('2027-01-01T00:00:00Z')
