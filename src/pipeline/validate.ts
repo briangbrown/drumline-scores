@@ -30,6 +30,9 @@ function validateSchema(showData: ShowData): GateResult {
   if (!metadata.date) errors.push('metadata.date is missing')
   if (typeof metadata.year !== 'number') errors.push('metadata.year is not a number')
   if (!Array.isArray(classes)) errors.push('classes is not an array')
+  // A recap page can go live before any division is filled in; publishing it
+  // would show an empty event in the app.
+  else if (classes.length === 0) errors.push('recap has no classes')
 
   for (const cls of classes) {
     if (!cls.classDef?.id) errors.push(`class missing classDef.id`)
@@ -146,17 +149,20 @@ function validateCaptionStructure(showData: ShowData, year: number): GateResult 
 // ---------------------------------------------------------------------------
 
 function validateDeduplication(showData: ShowData, season: SeasonMetadata): GateResult {
-  const errors: Array<string> = []
+  const warnings: Array<string> = []
 
-  // Check for date + venue collision with existing shows
+  // A re-published recap resolves to the same show id (event name + date),
+  // so the sync updates it in place. Two different shows on one date are
+  // legitimate (2019 Prelims + Finals, 2022/2023 live + virtual), so a date
+  // collision is only a warning.
   const showDate = showData.metadata.date
   for (const existing of season.shows) {
     if (existing.date === showDate && existing.id !== showData.metadata.id) {
-      errors.push(`Possible duplicate: show date "${showDate}" matches existing show "${existing.id}"`)
+      warnings.push(`Another show shares the date "${showDate}": "${existing.id}"`)
     }
   }
 
-  return { name: 'Change Detection', passed: errors.length === 0, errors, warnings: [] }
+  return { name: 'Change Detection', passed: true, errors: [], warnings }
 }
 
 // ---------------------------------------------------------------------------

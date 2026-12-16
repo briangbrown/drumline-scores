@@ -39,12 +39,35 @@ ${failure.suggestedAction}
 *Filed automatically by the score ingestion pipeline.*`
 }
 
+function issueTitle(failure: IssueFailure): string {
+  return `[Score Pipeline] ${failure.failureType} — ${failure.eventName} (${failure.date})`
+}
+
+function openPipelineIssueTitles(): Array<string> {
+  const out = execFileSync('gh', [
+    'issue', 'list', '--label', 'score-pipeline', '--state', 'open', '--limit', '200',
+    '--json', 'title', '--jq', '.[].title',
+  ], { encoding: 'utf-8' })
+  return out.split('\n').map((t) => t.trim()).filter((t) => t.length > 0)
+}
+
+/**
+ * File an issue unless an open score-pipeline issue already has the same
+ * title. A session polls every few minutes, so without this one broken recap
+ * would file dozens of identical issues.
+ */
+function reportFailureOnce(failure: IssueFailure): boolean {
+  if (openPipelineIssueTitles().includes(issueTitle(failure))) return false
+  reportFailure(failure)
+  return true
+}
+
 function reportFailure(failure: IssueFailure): void {
-  const title = `[Score Pipeline] ${failure.failureType} — ${failure.eventName} (${failure.date})`
+  const title = issueTitle(failure)
   const body = formatIssueBody(failure)
   const labels = ['score-pipeline']
 
-  if (failure.gate === 'validation-failure') labels.push('validation-failure')
+  if (failure.failureType.toLowerCase().includes('validation')) labels.push('validation-failure')
   if (failure.failureType.includes('not posted')) labels.push('missing-scores')
   if (failure.failureType.includes('ensemble')) labels.push('new-ensemble')
 
@@ -65,5 +88,5 @@ function reportFailure(failure: IssueFailure): void {
 // Exports
 // ---------------------------------------------------------------------------
 
-export { formatIssueBody, reportFailure }
+export { formatIssueBody, issueTitle, reportFailure, reportFailureOnce }
 export type { IssueFailure }

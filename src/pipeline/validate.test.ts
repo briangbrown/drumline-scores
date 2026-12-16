@@ -251,12 +251,15 @@ describe('validateDeduplication', () => {
     expect(validateDeduplication(show2025, season).passed).toBe(true)
   })
 
-  it('should fail when date collides with a different show id', () => {
+  it('should pass with a warning when another show shares the date', () => {
     const season: SeasonMetadata = {
       year: 2025,
       shows: [{ id: 'different-id', eventName: 'Same Date Show', date: show2025.metadata.date, round: '' }],
       classes: [],
     }
-    expect(validateDeduplication(show2025, season).passed).toBe(false)
+    const result = validateDeduplication(show2025, season)
+    expect(result.passed).toBe(true)
+    expect(result.warnings).toHaveLength(1)
+    expect(result.warnings[0]).toContain('different-id')
   })
 })

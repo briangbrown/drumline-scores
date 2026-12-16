@@ -1,179 +1,144 @@
-# Automated Score Pipeline — Operator Guide
+# Score Sync — Operator Guide
 
-Automated pipeline that detects new RMPA scores, downloads and parses them, validates the data, and merges to `main` via auto-merged PRs for deployment via Cloudflare Pages.
+One workflow, `score-sync.yml`, finds new and corrected RMPA recaps on `rmpa.org/scores`, validates them, imports them, and merges the data to `main` through an auto-merged PR. Cloudflare Pages then deploys it.
 
-For the full design rationale, see [`docs/designs/AUTO_SCORE_PIPELINE.md`](../../docs/designs/AUTO_SCORE_PIPELINE.md).
-For the implementation plan, see [`docs/plans/pipeline-implementation-plan.md`](../../docs/plans/pipeline-implementation-plan.md).
-
----
-
-## Season Checklist
-
-### Pre-Season Setup (late January) — Automatic
-
-On **January 25**, the `season-lifecycle.yml` workflow automatically:
-
-1. Creates `public/data/<YEAR>/season.json` (if it doesn't exist)
-2. Resets `data/poll-state.json` for the new season
-3. Opens and squash-merges a PR to `main`
-4. Enables all 4 season workflows (`schedule-watcher`, `score-poller`, `sunday-reconciliation`, `score-fallback`)
-5. Files a summary issue with a verification checklist
-
-**Your only task:** check the summary issue and verify `rmpa.org/competitions` has the new season's events listed.
-
-You can also trigger this manually: Actions → Season Lifecycle → Run workflow → select `enable`.
-
-### Post-Season Teardown (late April) — Automatic
-
-On **April 30**, the `season-lifecycle.yml` workflow automatically:
-
-1. Disables all 4 season workflows
-2. Files a summary issue
-
-**Your only task:** review and close any remaining open `score-pipeline` issues.
-
-`season-lifecycle.yml` stays enabled year-round and will re-enable the pipeline next January.
-
-You can also trigger this manually: Actions → Season Lifecycle → Run workflow → select `disable`.
-
-### Required Secret: `PIPELINE_PAT`
-
-The pipeline workflows use a Personal Access Token to enable/disable workflows, push workflow file changes, and create/merge PRs (the default `GITHUB_TOKEN` can't do this). The PAT needs the **`actions: write`**, **`contents: write`**, **`pull_requests: write`**, and **`workflows: write`** scopes.
-
-To set it up:
-1. Create a fine-grained PAT at [github.com/settings/tokens](https://github.com/settings/tokens) with `actions: write`, `contents: write`, `pull_requests: write`, and `workflows: write` permissions scoped to this repository
-2. Add it as a repository secret named `PIPELINE_PAT` at Settings → Secrets and variables → Actions
+For the design and its rationale, see [`docs/designs/SCORE_SYNC_REDESIGN.md`](../../docs/designs/SCORE_SYNC_REDESIGN.md). The earlier multi-workflow pipeline is described in [`AUTO_SCORE_PIPELINE.md`](../../docs/designs/AUTO_SCORE_PIPELINE.md) for history only.
 
 ---
 
-## How the Pipeline Works
+## Season checklist
 
-### Stages
+There is nothing to switch on or off. The workflow's crons only fire February–April, and a monthly keepalive stops GitHub from disabling it during the off-season.
 
-| Stage | Workflow | Schedule | Purpose |
-|-------|----------|----------|---------|
-| 1 | `schedule-watcher.yml` | Thu/Fri/Sat 2 PM MT | Fetch schedules, parse retreat times, write poller cron, enable poller |
-| 2 | `score-poller.yml` | Dynamic cron (per-retreat UTC windows set by watcher) | Poll for new/changed scores during retreat window, self-disables after import |
-| 3 | `sunday-reconciliation.yml` | Sunday noon MT | Re-check weekend recaps for score corrections |
-| 4 | `score-fallback.yml` | Mon–Fri noon MT | Catch anything the other stages missed |
-| 5 | `season-lifecycle.yml` | Jan 25 + Apr 30 noon MT | Enable/disable season workflows (always enabled) |
+- **Before the season:** check that `rmpa.org/competitions` lists the new season's events. Optionally run a dry run (below) on the first show weekend.
+- **After the season:** review and close any open `score-pipeline` issues.
+- A new season's `public/data/<year>/season.json` is created automatically by the first import.
 
-### Dynamic Poller Scheduling
+### Required secrets
 
-The score poller does **not** use a static cron. Instead:
+| Secret | Used for |
+|---|---|
+| `PIPELINE_PAT` | Checkout, pushing the data branch, creating and merging the PR, filing issues. A fine-grained token scoped to this repository with **`contents: write`**, **`pull-requests: write`** and **`issues: write`**. The `actions` and `workflows` permissions the old pipeline needed are no longer required. |
+| `PIPELINE_ISSUE_ASSIGNEE` | Optional. GitHub login to assign pipeline issues to. |
 
-1. The **schedule watcher** parses retreat times from `rmpa.org/competitions`
-2. It computes one polling window per pending retreat (retreat time to +2 hours)
-3. It rewrites `score-poller.yml` with distinct cron entries per retreat, each tagged with metadata comments (`# retreat:<utc> final:<bool>`)
-4. It enables the poller workflow and commits both `poll-state.json` and `score-poller.yml`
+The keepalive job uses the built-in `GITHUB_TOKEN`.
 
-Each retreat entry in `poll-state.json` has an `isFinal` flag. When a final retreat is imported, all same-day pending retreats (e.g., a mid-day Regional A retreat) are automatically resolved.
+---
 
-After a successful import, the poller rewrites the cron to remove completed windows. When no pending retreats remain, it self-disables. On weeks with no show, the poller never fires.
+## How it works
 
-**Double-retreat shows:** Some shows have a mid-day Regional A retreat and a later evening retreat. Both get their own cron window. Scores may be posted after the mid-day retreat (partial results) and updated after the evening retreat (final results). The poller handles both cases.
+### Triggers
 
-### Data Flow
+All crons are in `America/Denver` time, so DST needs no handling.
 
-```
-rmpa.org/competitions → Schedule Watcher → poll-state.json + score-poller.yml cron
-                                                ↓
-                              Score Poller (enabled, fires on cron)
-                                                ↓
-rmpa.org/scores → download → parse → validate → commit to main → self-disable
-                                                         ↓
-                                              Cloudflare Pages deploys
-```
+| Trigger | Cron | What runs |
+|---|---|---|
+| Show night | `47 11,15,18 * 2-4 5,6` — 11:47 AM, 3:47 PM, 6:47 PM, Fri + Sat, Feb–Apr | `sync.ts --session` |
+| Daily catch-up | `23 12 * 2-4 *` — 12:23 PM daily, Feb–Apr | `sync.ts` (one pass) |
+| Keepalive | `11 9 1 * *` — 9:11 AM on the 1st of each month | re-enables the workflow via the API |
+| Manual | Actions → Score Sync → Run workflow | `mode` (`once` / `session`), `dry_run`, `now` |
 
-### Key Files
+Runs share the concurrency group `score-sync` and queue rather than cancel, so two runs never write at once.
+
+### Sync pass
+
+1. Fetch `rmpa.org/scores` and list this season's recaps.
+2. Fetch each recap and hash it. If the hash matches the stored `sourceHash`, skip it.
+3. Parse and validate. On failure, file an issue (once per title while it stays open) and move on.
+4. If the recap has fewer classes than the stored show, don't import it; file a "Recap lost classes" issue.
+5. Otherwise save the HTML to `data/scores/<year>/YYYY-MM-DD_Event_Name.html` and import it.
+6. If anything changed, publish: branch `chore/score-sync-<timestamp>` → PR → squash merge.
+
+A quiet day produces no commit. A recap that disappears from `rmpa.org/scores` (as during State week) is never treated as a deletion.
+
+### Show-night session
+
+1. Read today's event and retreat times from `rmpa.org/competitions`. No event → one pass, exit.
+2. Window = first retreat − 15 min to final retreat + 3 h. If the schedule can't be read, 4:00–11:30 PM.
+3. If the window opens more than 3 h from now, run one pass and exit; a later trigger covers it.
+4. Otherwise wait for the window, then run a pass every 150 seconds. Re-read the schedule every 30 minutes to follow delays.
+5. Exit once tonight's final scores are in, at least 90 minutes have passed since the final retreat, and nothing changed for 20 minutes.
+6. If the window ends without final scores, file a "Scores not posted" issue.
+
+Sessions stop themselves after 5 h 40 m (GitHub's job limit is 6 h). Mid-day partial results are imported when they appear and replaced when the full recap is posted at the same URL.
+
+### Key files
 
 | File | Purpose |
-|------|---------|
-| `data/poll-state.json` | Tracks retreat times, import status, and cool-down windows |
-| `.github/workflows/score-poller.yml` | Dynamic cron rewritten by the schedule watcher each week |
-| `public/data/<year>/season.json` | Season metadata — show list with `sourceHash` for change detection |
-| `public/data/<year>/<show-id>.json` | Per-show score data (served as static assets) |
-| `data/scores/<year>/*.html` | Archived source HTML from CompetitionSuite |
+|---|---|
+| `.github/workflows/score-sync.yml` | The only pipeline workflow |
+| `public/data/<year>/season.json` | Show list with `sourceUrl` and `sourceHash` per show — the only pipeline state |
+| `public/data/<year>/<show-id>.json` | Per-show score data |
+| `data/scores/<year>/*.html` | Archived source HTML |
 
 ---
 
-## DST Handling
+## Dry runs and manual runs
 
-All static-schedule workflows use GitHub Actions' native `timezone: America/Denver` on their cron entries. Times are specified in Mountain time and automatically adjust for DST — no manual action required.
+**Actions → Score Sync → Run workflow:**
 
-The **score poller** cron is dynamically written in exact UTC by the schedule watcher, so it is always correct regardless of DST.
+- `mode: once`, `dry_run: true` — one pass against the live sites; prints what would be imported, committed and filed, and changes nothing.
+- `mode: session`, `dry_run: true`, `now: 2027-02-13T15:47:00-07:00` — runs a session as if it were that time (useful on a real show day to check schedule parsing).
+
+Locally:
+
+```bash
+npx tsx src/pipeline/cli/sync.ts --dry-run
+npx tsx src/pipeline/cli/sync.ts --session --dry-run --now 2027-02-13T15:47:00-07:00
+```
 
 ---
 
 ## Troubleshooting
 
-### Pipeline filed a "Validation failure" issue
+### "Validation failure" issue
 
-A show's parsed data failed one of the validation gates. The issue body lists which gate failed and the specific errors.
+The issue lists the gate and the errors. Common causes: a new class that doesn't match the caption structure (check the era definition), unexpected ensemble name characters, or caption totals that don't add up. Fix the cause, or import by hand (below). Close the issue so a recurrence files a new one.
 
-**Common causes:**
-- New class appeared that doesn't match the expected caption structure → check if the era definition needs updating
-- Ensemble name parsing produced unexpected characters → manual import with `npx tsx src/import.ts`
-- Score math doesn't add up (caption totals ≠ overall total) → may be a CompetitionSuite formatting issue
+### "Scores not posted" issue
 
-### Pipeline filed a "Scores not posted" issue
+No final recap for tonight's show within 3 hours of the final retreat. Check `rmpa.org/scores`: the show may have been delayed or cancelled, or results posted late. The daily catch-up imports late results automatically.
 
-Scores weren't detected within 2 hours of the scheduled retreat time.
+### "Recap lost classes" issue
 
-**Common causes:**
-- Show was delayed or cancelled — check `rmpa.org/scores` manually
-- Retreat time on the schedule was wrong — the Sunday reconciliation or daily fallback will catch it when scores eventually appear
-- Score poller cron was disabled — trigger the schedule watcher manually to re-enable it
+A recap now has fewer classes than the stored show, which usually means a partially re-posted recap. The stored data is kept. Once the full recap is back, the next pass imports it; close the issue.
 
 ### Scores were posted but not picked up
 
-1. Check if `poll-state.json` has a `pending` retreat for the show date
-2. If not, the schedule watcher may not have run — trigger it manually: Actions → Schedule Watcher → Run workflow
-3. Check if the retreat time in `poll-state.json` is correct (scores are posted after retreat)
-4. Run the fallback manually: Actions → Score Fallback → Run workflow
+1. Open the workflow run for that evening. The log prints the session window, each pass, and why the session ended.
+2. Run the workflow manually with `mode: once`.
 
 ### Manual import
 
-If the pipeline can't handle a show, import it manually:
-
 ```bash
-# Download the recap HTML
-curl -o data/scores/<year>/<filename>.html "<competitionsuite-url>"
-
-# Run the import
-npx tsx src/import.ts data/scores/<year>/<filename>.html --year <year> --source-url "<competitionsuite-url>"
+curl -o "data/scores/<year>/<YYYY-MM-DD_Event_Name>.html" "<recap-url>"
+npx tsx src/import.ts "data/scores/<year>/<YYYY-MM-DD_Event_Name>.html" --year <year> --source-url "<recap-url>"
 ```
 
-### Viewing pipeline logs
-
-Each workflow run's logs are visible on the GitHub Actions tab. The CLIs log their decision tree:
-- "No upcoming events" / "No actionable retreats" → exited early (normal)
-- "Fetching..." → checked for scores
-- "unchanged" → hash matched, no import needed
-- "new" / "changed" → import triggered
-- "✓ Validation passed" → committed
-- "✗ Validation failed" → issue filed
+Passing `--source-url` lets the sync recognise the show later instead of importing it again.
 
 ---
 
-## Architecture
+## Code
 
 ```
 src/pipeline/
-├── pollState.ts          # Poll state manager (read/write/query)
-├── pollerCron.ts         # Compute and write dynamic poller cron schedule
-├── contentHash.ts        # SHA-256 hashing for change detection
-├── scrapeScores.ts       # Parse rmpa.org/scores HTML
-├── scrapeSchedule.ts     # Parse competition schedules for retreat times
-├── validate.ts           # 6 validation gates
-├── reportIssue.ts        # GitHub issue filing
-├── commit.ts             # Git commit wrappers
-├── integration.test.ts   # Full season simulation tests
-├── pollerCron.test.ts    # Cron computation tests
+├── sync.ts            # Sync pass + session loop (all I/O injected)
+├── session.ts         # Session window, early exit and done rules
+├── time.ts            # America/Denver date and time helpers
+├── store.ts           # Reads season.json, writes recap HTML + imports
+├── importShow.ts      # Import logic shared with src/import.ts
+├── publish.ts         # git + gh publisher (branch → PR → merge)
+├── commitMessage.ts   # Commit/PR title and body
+├── scrapeScores.ts    # Parse rmpa.org/scores
+├── scrapeSchedule.ts  # Parse rmpa.org/competitions + schedules
+├── contentHash.ts     # SHA-256 change detection
+├── validate.ts        # Validation gates
+├── reportIssue.ts     # GitHub issue filing (deduplicated)
+├── simulation/        # Virtual clock, simulated sites, season replays, fault scenarios
 └── cli/
-    ├── watchSchedule.ts  # Stage 1 — parse schedules, write poller cron, enable poller
-    ├── pollScores.ts     # Stage 2 — poll for scores, self-disable when done
-    ├── reconcile.ts      # Stage 3 entry point
-    ├── fallback.ts       # Stage 4 entry point
-    └── backfillHashes.ts # One-time hash backfill script
+    ├── sync.ts            # Workflow entry point
+    └── backfillHashes.ts  # One-time hash backfill (historical)
 ```
+
+The season replays (`simulation/seasonReplay2026.test.ts`, `seasonReplay2025.test.ts`) and fault scenarios (`simulation/faults.test.ts`) run the real sync code against past seasons published on a virtual timeline, in a few seconds, as part of `npm test`.

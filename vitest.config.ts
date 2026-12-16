@@ -15,8 +15,8 @@ export default defineConfig({
         'src/data.ts',
         'src/hooks/**',
         'src/pipeline/cli/**',
-        'src/pipeline/commit.ts',
-        'src/pipeline/pollerCron.ts',
+        // Runs git and gh; exercised through the simulation's fake publisher.
+        'src/pipeline/publish.ts',
         'src/pipeline/reportIssue.ts',
       ],
       thresholds: {
