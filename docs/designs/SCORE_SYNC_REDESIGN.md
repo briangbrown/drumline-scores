@@ -125,6 +125,13 @@ on:
         type: choice
         options: [once, session]
         default: once
+      dry_run:
+        type: boolean
+        default: false
+      now:
+        description: 'Pretend the run starts at this ISO time (testing only)'
+        type: string
+        default: ''
 
 concurrency:
   group: score-sync
@@ -145,10 +152,15 @@ jobs:
       - uses: actions/setup-node@v5
         with: { node-version: '24', cache: npm }
       - run: npm ci
-      - run: npx tsx src/pipeline/cli/sync.ts ${{ (github.event.schedule == '47 11,15,18 * 2-4 5,6' || inputs.mode == 'session') && '--session' || '' }}
+      - run: npx tsx src/pipeline/cli/sync.ts
         env:
           GH_TOKEN: ${{ secrets.PIPELINE_PAT }}
           PIPELINE_ISSUE_ASSIGNEE: ${{ secrets.PIPELINE_ISSUE_ASSIGNEE }}
+          # Inputs go through env, not the command line, so free text in
+          # `now` can never be interpreted by the shell.
+          SYNC_SESSION: ${{ (github.event.schedule == '47 11,15,18 * 2-4 5,6' || inputs.mode == 'session') && '1' || '' }}
+          SYNC_DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+          SYNC_NOW: ${{ inputs.now }}
 
   keepalive:
     if: github.event.schedule == '11 9 1 * *'
@@ -294,14 +306,197 @@ The old design estimated ~330 billed minutes per season. The new one uses about 
 
 Kept: `scrapeScores.ts`, `scrapeSchedule.ts`, `contentHash.ts`, `validate.ts`, `reportIssue.ts`, `urlValidation.ts`, `import.ts`.
 
-New pure logic gets unit tests: the session window calculation (retreats → start/end, fallback window, the 90-minute early exit), recap-to-show date matching, and the "changed vs unchanged" decision.
+See [Testing plan](#testing-plan) for how the replacement is tested.
+
+---
+
+## Testing plan
+
+The old pipeline could only be exercised on a real show night, and it was exercised on one. The new pipeline must be testable at any time of year, in seconds, against a full season. The plan has four layers: unit tests for the pure logic, a **season replay** that publishes a past season's recaps on a virtual clock, fault scenarios layered on that replay, and a short live check before the first real show night.
+
+### Testability seams
+
+`sync.ts` stays a thin CLI. The logic lives in a module, `src/pipeline/sync.ts` (the CLI is `src/pipeline/cli/sync.ts`), that takes its side effects as arguments:
+
+```typescript
+type SyncDeps = {
+  clock: { now: () => Date; sleep: (ms: number) => Promise<void> }
+  site: {
+    fetchScoresPage: () => Promise<string>
+    fetchRecap: (url: string) => Promise<string>
+    fetchCompetitionsPage: () => Promise<string>
+    fetchSchedule: (url: string) => Promise<string>
+  }
+  store: { readSeason: (year: number) => SeasonMetadata | null; importRecap: (html: string, url: string, year: number) => void }
+  publisher: { publish: (changes: Array<ShowChange>) => Promise<void> }
+  issues: { fileOnce: (failure: IssueFailure) => Promise<void> }
+}
+
+function runSyncOnce(deps: SyncDeps, year: number): Promise<SyncResult>
+function runSession(deps: SyncDeps, options: SessionOptions): Promise<SessionReport>
+```
+
+Production passes real `fetch`, the real clock, `import.ts`, the git/`gh` publisher and `reportFailure`. Tests pass fakes. The CLI is the only file excluded from coverage; `src/pipeline/sync.ts` and the simulation code are covered.
+
+Two flags make the real CLI rehearsable off-season:
+
+- `--now <ISO time>` pretends the run starts at that time (the clock still advances normally from there).
+- `--dry-run` runs everything except the publisher and the issue reporter, which print what they would do: the files changed, commit message, PR title, and issue title and body.
+
+### Layer 1: unit tests (pure logic)
+
+| Function | Cases |
+|---|---|
+| Session window | single retreat; split retreat (window opens at the early retreat); no retreats found (4:00–11:30 PM fallback); window more than 90 min away (exit); window already closed (single sync, exit); a late Friday retreat whose window crosses midnight; retreat dates either side of the DST change (Mar 8, 2026) |
+| Recap-to-show matching | scores-page date formats (`March, 29 2025`, `April 4, 2026`); a recap dated yesterday is not tonight's; a recap seen after midnight still belongs to the previous day's event; **two recaps on one date** (2019 Prelims + Finals, 2022 live + virtual) — the session waits for the final-retreat recap, not just the first one |
+| Change decision | known URL + same hash → skip; known URL + new hash → update; unknown URL → add; unknown URL whose date and venue match an existing show → update in place (Gate 5) |
+| Session exit | final recap imported → cool-down → exit; a correction during the cool-down is imported; 5 h 40 m runtime cap ends the session even mid-cool-down |
+| Issue dedupe | same title already open → no new issue; closed issue with the same title → new issue |
+
+Existing tests for `scrapeScores`, `scrapeSchedule`, `contentHash` and `validate` stay. `integration.test.ts` is ported to call `runSyncOnce` with fakes; the cases that only exercise `pollState` or `pollerCron` are deleted along with those modules.
+
+### Layer 2: season replay
+
+The core of the plan. A Vitest suite (`src/pipeline/simulation/seasonReplay.test.ts`) replays the **2026 season** against the new pipeline on a virtual clock, from February 1 to April 30, in a few seconds. A second replay of **2025** covers Friday and back-to-back shows (see below).
+
+2026 is the right source season because it has every case the pipeline must handle:
+
+| Date (2026) | Event | Retreats (MT) | What it exercises |
+|---|---|---|---|
+| Sat Feb 14 | Show #1 | 5:28 PM | first show of the season; empty `season.json` |
+| Sat Feb 21 | Show #2 | 5:18 PM | steady state |
+| Sat Feb 28 | Show #3 | 1:45 PM (Regional A), 6:55 PM | **mid-day partial publication** |
+| Sat Mar 7 | Show #4 | 6:49 PM | last show before DST (MST) |
+| Sat Mar 14 | — | — | **off-week**: triggers fire, no show |
+| Sat Mar 21 | Show #5 | 4:56 PM | first show after DST (MDT) |
+| Sat Mar 28 | Prelims | 12:45 PM (Regional A), 7:16 PM | **mid-day partial**, then **State-week unpublish** |
+| Sat Apr 4 | Finals | 8:07 PM | **republish** of the whole season plus Finals; latest retreat |
+
+#### Second replay: 2025 (Friday and back-to-back shows)
+
+Every 2026 show was on a Saturday. Other seasons were not:
+
+| Season | Non-Saturday or back-to-back shows |
+|---|---|
+| 2019 | Prelims and Finals on the **same day** (Apr 6): two recaps, one date |
+| 2021 | Show #1, Prelims and Finals on **Fridays** |
+| 2022 | Virtual Finals on **Friday Apr 15**, live Finals on Saturday Apr 16; two recaps on the same date for Shows #2 and #4 |
+| 2023 | Virtual Show #3 on **Friday Mar 17**, live Show #3 on Saturday Mar 18 |
+| 2025 | Prelims on **Friday Mar 28**, Finals on **Saturday Mar 29** |
+
+So the suite also replays **2025** from the committed `data/scores/2025/` files, which covers the riskiest pattern: a Friday show immediately followed by a Saturday show.
+
+| Date (2025) | Event | Retreats (MT, synthetic) | What it exercises |
+|---|---|---|---|
+| Sat Feb 8 – Sat Mar 8 | Shows #1–#5 | 5:30 PM | five consecutive Saturdays; Show #5 is the last before DST (Mar 9) |
+| Sat Mar 15 | — | — | off-week |
+| Sat Mar 22 | Show #6 | 5:30 PM | first show after DST |
+| **Fri Mar 28** | Prelims | 2:00 PM (Regional A), 9:30 PM | a **Friday** session; a final retreat late enough that the window (to 12:30 AM) **crosses midnight** |
+| **Sat Mar 29** | Finals | 8:00 PM | a Saturday session the **day after** a session; Friday's late corrections still in flight |
+
+2025 has no schedule pages in the repo, so the retreat times are synthetic. The 9:30 PM Prelims retreat is deliberately late to force the midnight crossing. There is no State-week unpublish in the 2025 replay (one day separates Prelims and Finals); the 2026 replay covers that.
+
+Extra assertions for the 2025 replay:
+
+- **Friday triggers fire sessions** and the Prelims recap is imported on Friday night.
+- **Midnight crossing.** A recap posted at 12:10 AM Saturday is matched to Friday's Prelims (by the event date on the scores page, not the clock date), and the Friday session doesn't mistake it for Saturday's Finals.
+- **Back-to-back sessions.** The Friday session ends before Saturday's 11:47 AM trigger, so the `concurrency` group never blocks Saturday's session. A Prelims correction posted Saturday afternoon is imported by Saturday's session or the daily catch-up, and the Finals import is unaffected.
+
+#### Simulated source site
+
+`SimulatedSite` implements `site` from a timeline. At any virtual time it serves:
+
+- **`rmpa.org/scores`:** an HTML page, built in the same `<ul>` structure the real page uses, listing the recap links that are "published" at that moment.
+- **Recap URLs:** the recap HTML published at that moment for that URL. Each show gets a stable fake CompetitionSuite URL (`https://recaps.competitionsuite.com/sim-<show-id>.htm`) so the same URL can carry partial, full and corrected content over time. Unpublished URLs return 404.
+- **`rmpa.org/competitions` and schedule pages:** built from the dates and retreat times above, published 10 days before each show.
+
+The recap content comes from the committed `data/scores/2026/*.html` files. Three variants are derived from each file at test time:
+
+| Variant | How it's made | Used for |
+|---|---|---|
+| **Final** | the committed file, unchanged | full results |
+| **Partial** | the committed file with every division removed except Regional A (divisions are delimited by `header-division-name` headings) | mid-day publication on Show #3 and Prelims |
+| **Corrected** | the committed file with one ensemble's location text changed | a correction: new hash, valid data, small diff |
+
+#### Publication timeline
+
+| Virtual time | Change to the site |
+|---|---|
+| Show date − 10 days, 9:00 AM | schedule page published |
+| Early retreat + 25 min (split shows) | recap URL appears on the scores page with **Partial** content |
+| Final retreat + 35 min | recap content becomes **Final** (same URL) |
+| Final retreat + 50 min | Show #2 and Show #5 only: content becomes **Corrected**, inside the cool-down |
+| Next day, 10:00 AM | Show #4 only: content becomes **Corrected**, after the session has ended (daily catch-up must find it) |
+| Prelims final retreat + 3 days | **State-week unpublish**: every 2026 link removed from the scores page; recap URLs return 404 |
+| Finals retreat + 45 min | **Republish**: all 2026 links back (Shows #1–#5, Prelims), plus Finals with **Final** content |
+
+#### Simulated scheduler
+
+A `SimulatedScheduler` fires the workflow's cron entries (the three show-night triggers and the daily catch-up, read from `score-sync.yml` so the test breaks if they drift) and applies GitHub's behaviour:
+
+- each trigger starts after a **seeded random delay of 0–60 minutes**;
+- one seeded show-night trigger per run is **dropped entirely**;
+- the `concurrency` group is honoured: a trigger that fires while a session runs waits, and only the newest pending trigger is kept.
+
+The suite runs with a fixed list of seeds (e.g. 10) so a failure is reproducible, plus one seed with zero delay and no drops as the baseline.
+
+Fake `publisher` and `issues` record every commit and issue in memory. `store` imports into a temporary directory seeded with an empty 2026 `season.json`.
+
+#### Invariants checked after every simulated sync pass
+
+1. **Never deletes.** The set of show IDs in `season.json` only grows, and no show JSON file disappears, including through State week.
+2. **Partial publication is safe.** After the partial import, the show JSON contains only the Regional A classes and passes validation. After the final import, it has every class, and no class from the partial is missing.
+3. **Depublication is a no-op.** From the unpublish until the republish there are no commits, no issues, and no fetch errors reported as failures.
+4. **Republish is cheap.** After the republish, only Finals is added. Unchanged shows produce no commits and no `lastImportedUtc` changes.
+5. **Quiet when nothing changes.** The number of commits equals the number of content changes in the timeline (first publish, partial → final, each correction). Off-week and non-show triggers produce zero commits.
+6. **Session limits.** No session runs longer than 5 h 40 m. Each show-night session ends within cool-down + one poll interval after its final recap is imported, or at the window end.
+
+#### Assertions at the end of the run
+
+- **Final data matches a clean import.** Every show JSON and the 2026 `season.json` (ignoring `lastImportedUtc` and with the fake URLs) is identical to importing each final recap once with `import.ts`. Show #2, #4 and #5 match the **Corrected** variant.
+- **Latency.** With the baseline seed, every publication inside a session window is imported within **one poll interval (150 s) plus one pass**. With delayed seeds, it is imported within the same bound once a session is running, and the report shows the worst case.
+- **Catch-up.** The Show #4 next-day correction is imported by the daily catch-up the same day.
+- **Issues.** The baseline run files **zero** issues.
+
+### Layer 3: fault scenarios
+
+Each scenario reuses the 2026 replay with one change to the timeline or the fakes, and asserts a specific outcome.
+
+| Scenario | Change | Expected |
+|---|---|---|
+| Scores never posted | Show #2's recap is never published | exactly **one** "scores not posted" issue at window end; nothing else affected |
+| Broken recap | Show #4's first publication is a truncated file that fails validation, replaced by the Final 20 min later | one validation issue (not one per poll); the Final is imported when it appears |
+| Link before content | Show #5's link appears 10 min before the recap URL stops returning 404 | fetch errors are logged and retried; no issue; import when content appears |
+| Retreat delayed | Show #3's schedule moves its final retreat 90 min later at 3:00 PM on the day | session re-reads the schedule and extends its window; final recap still imported |
+| No schedule | Show #1 has no schedule link | fallback window (4:00–11:30 PM) is used; import still happens |
+| Partial only | Prelims' Final never replaces the Partial | partial data stays published; one "scores not posted" issue for the final retreat |
+| Site down | `rmpa.org/scores` returns 503 for 30 min after the Show #5 retreat | passes fail softly and retry; import happens when the site recovers; no issue |
+| Publish fails | the fake publisher throws once on the Show #1 import | the change is retried on the next pass; no duplicate commit |
+| URL change | Prelims republishes under a new URL after State week | Gate 5 matches date and venue; existing show updated, no duplicate |
+| All triggers late | every show-night trigger delayed 60 min | all shows still imported; worst-case latency reported |
+| Two recaps, one date | 2026 Finals also publishes a second recap (a "virtual" event) on Apr 4, 25 min before the live one | both imported as separate shows; the session keeps polling until the live Finals recap appears |
+| Same-day Prelims + Finals | 2025 Prelims moved to Saturday Mar 29 at 1:00 PM, Finals at 8:00 PM (the 2019 pattern) | one session covers both; Prelims is imported mid-afternoon and does not end the session |
+
+### Layer 4: live checks
+
+The replay proves the logic; these confirm the real network, `gh` and workflow wiring.
+
+1. **Off-season dry runs, before merging the workflow.** Run the CLI locally and from `workflow_dispatch`:
+   - `sync.ts --dry-run`: real `rmpa.org/scores`; with `sourceUrl` backfilled, expect "no changes".
+   - `sync.ts --session --dry-run --now 2026-03-28T11:47:00-06:00`: real competitions page if it still lists 2026; otherwise this exercises the "no event" path.
+2. **Publish path.** One `workflow_dispatch` in `once` mode, with a deliberately stale hash for one 2026 show in `season.json`, so the run re-imports it and goes through branch → PR → merge → pull for real. The resulting PR should contain only the expected files.
+3. **First 2027 weekend.** On the first Friday or Saturday of the 2027 season, run `mode: session` with `--dry-run` by hand before the first scheduled session, and read the log: event found, retreat times parsed, window computed.
+
+### CI
+
+Layers 1–3 run in `npm test` and the coverage workflow. The season replay must stay fast (target under 10 seconds) so it runs on every PR; the virtual clock makes this possible because `sleep` returns immediately after advancing time.
 
 ---
 
 ## Migration
 
 1. **Backfill `sourceUrl`** into `public/data/2026/season.json` (extend `backfillHashes.ts` to match `rmpa.org/scores` entries by date). Without it, the first sync re-imports every 2026 show once — harmless, but noisy.
-2. **Land `sync.ts`, `publish.ts` and `score-sync.yml`** in one PR. Test with `workflow_dispatch` (`mode: once`, then `mode: session`) against the 2026 data, which should report no changes.
+2. **Land `sync.ts`, `publish.ts` and `score-sync.yml`** in one PR, with the unit tests, both season replays and the fault scenarios from the [Testing plan](#testing-plan) passing. Then run the Layer 4 live checks.
 3. **Delete the old workflows and modules** in the same PR, or a follow-up once a dispatch run has passed.
 4. **Update docs:** rewrite `AUTO_SCORE_PIPELINE.md` to describe this design (or replace it with this file), update `src/pipeline/README.md` and `docs/ARCHITECTURE.md`.
 5. **Narrow `PIPELINE_PAT`** to `contents` and `pull-requests` (manual step for the repo owner).
@@ -331,5 +526,5 @@ The site already deploys on Cloudflare. A Worker cron fires to the minute, could
 | Question | Proposal |
 |---|---|
 | Is a 150-second poll of `rmpa.org/scores` acceptable to RMPA? | Fetch one page per poll with a descriptive User-Agent, and only fetch recap pages for entries dated within the last 7 days during sessions. |
-| Should sessions also run on Thursdays or Sundays? | No shows on those days in 2015–2026. The daily catch-up covers any outlier. |
+| Should sessions also run on Thursdays or Sundays? | No shows on those days in 2015–2026. Friday shows did happen (2021, 2022, 2023, 2025) and are covered by the Friday triggers. The daily catch-up covers any outlier. |
 | Should data still go through PR + auto-merge? | Yes, for now. A ruleset bypass for a GitHub App would allow direct pushes, but the PR trail is useful and costs about 20 seconds per import. |
