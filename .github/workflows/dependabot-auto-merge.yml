@@ -1,0 +1,78 @@
+name: Dependabot Auto-Merge
+
+# Merges Dependabot PRs whose updates are all patch or minor, after the full
+# test suite (with coverage thresholds) and the production build pass here.
+# Major updates are left open for a person to review.
+#
+# Tests run in this workflow instead of as a required status check on `main`:
+# a required check would block the score-sync pipeline, which merges its data
+# PRs as soon as it opens them, and PRs that Code Coverage's path filter skips.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Read Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # For grouped PRs, update-type is the largest change in the group.
+      - name: Skip major updates
+        id: eligible
+        env:
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+        run: |
+          if [ "$UPDATE_TYPE" = "version-update:semver-patch" ] || [ "$UPDATE_TYPE" = "version-update:semver-minor" ]; then
+            echo "merge=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Update type '$UPDATE_TYPE' needs review; leaving the PR open."
+            echo "merge=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.eligible.outputs.merge == 'true'
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        if: steps.eligible.outputs.merge == 'true'
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        if: steps.eligible.outputs.merge == 'true'
+        run: npm ci
+
+      - name: Run tests with coverage
+        if: steps.eligible.outputs.merge == 'true'
+        run: npm run test:coverage
+
+      - name: Build
+        if: steps.eligible.outputs.merge == 'true'
+        run: npm run build
+
+      - name: Merge
+        if: steps.eligible.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --squash "$PR_URL"
