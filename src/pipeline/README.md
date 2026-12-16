@@ -10,7 +10,8 @@ For the design and its rationale, see [`docs/designs/SCORE_SYNC_REDESIGN.md`](..
 
 There is nothing to switch on or off. The workflow's crons only fire February–April, and a monthly keepalive stops GitHub from disabling it during the off-season.
 
-- **Before the season:** check that `rmpa.org/competitions` lists the new season's events. Optionally run a dry run (below) on the first show weekend.
+- **Before the season:** check that `rmpa.org/competition` lists the new season's events. Optionally run a dry run (below) on the first show weekend.
+- **After RMPA posts the first recap:** check that `rmpa.org/scores` still links CompetitionSuite recaps. RMPA moved its site to Wix in 2026, and the new scores page had no recaps yet in December 2026, so the scores-page parser (`scrapeScores.ts`) has not been checked against it. If the first show night files a "Scores not posted" issue while scores are visible on the site, this is the likely cause.
 - **After the season:** review and close any open `score-pipeline` issues.
 - A new season's `public/data/<year>/season.json` is created automatically by the first import.
 
@@ -53,8 +54,8 @@ A quiet day produces no commit. A recap that disappears from `rmpa.org/scores` (
 
 ### Show-night session
 
-1. Read today's event and retreat times from `rmpa.org/competitions`. No event → one pass, exit.
-2. Window = first retreat − 15 min to final retreat + 3 h. If the schedule can't be read, 4:00–11:30 PM.
+1. Read today's event from `rmpa.org/competition` and its retreat times from the linked CompetitionSuite schedule. No event → one pass, exit. If the page can't be read, or lists no events for the season (a layout change), assume there may be a show and use the fallback window.
+2. Window = first retreat − 15 min to final retreat + 3 h. If there's no CompetitionSuite schedule link (as on the Wix page so far), 4:00–11:30 PM.
 3. If the window opens more than 3 h from now, run one pass and exit; a later trigger covers it.
 4. Otherwise wait for the window, then run a pass every 150 seconds. Re-read the schedule every 30 minutes to follow delays.
 5. Exit once tonight's final scores are in, at least 90 minutes have passed since the final retreat, and nothing changed for 20 minutes.

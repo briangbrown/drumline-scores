@@ -20,8 +20,9 @@ import { runSession, runSyncOnce } from '../sync'
 import { denverDateOf } from '../time'
 import type { Clock, IssueReporter, SourceSite, SyncDeps } from '../sync'
 
-const SCORES_URL = 'https://rmpa.org/scores'
-const COMPETITIONS_URL = 'https://rmpa.org/competitions'
+const SCORES_URL = 'https://www.rmpa.org/scores'
+// Was /competitions before RMPA moved to Wix in 2026.
+const COMPETITIONS_URL = 'https://www.rmpa.org/competition'
 const USER_AGENT = 'drumline-scores score sync (+https://github.com/briangbrown/drumline-scores)'
 const FETCH_TIMEOUT_MS = 30_000
 

@@ -21,6 +21,54 @@ const splitRetreatHtml = readFileSync(
   'utf-8',
 )
 
+describe('parseCompetitionsPage — Wix page (2027 season)', () => {
+  const wixHtml = readFileSync(
+    resolve(import.meta.dirname, '../../data/test-fixtures/rmpa-competition-page-wix.html'),
+    'utf-8',
+  )
+  const events = parseCompetitionsPage(wixHtml)
+
+  it('should list every RMPA show with its date', () => {
+    expect(events.map((e) => e.date)).toEqual([
+      '2027-02-13', '2027-02-20', '2027-03-06', '2027-03-13', '2027-03-20', '2027-03-26', '2027-03-27',
+    ])
+  })
+
+  it('should skip listed events that have no schedule (WGI regional)', () => {
+    expect(events.some((e) => e.date === '2027-02-27')).toBe(false)
+  })
+
+  it('should name events by venue or round', () => {
+    expect(events[0].eventName).toBe('Monarch HS')
+    expect(events[5].eventName).toBe('RMPA State Championships Prelims')
+  })
+
+  it('should leave scheduleUrl null while Schedule is a plain button', () => {
+    expect(events.every((e) => e.scheduleUrl === null)).toBe(true)
+  })
+
+  it('should pick up a CompetitionSuite schedule link once one is attached', () => {
+    const url = 'https://schedules.competitionsuite.com/abc_standard.htm'
+    const linked = wixHtml.replace(
+      /<button([^>]*)aria-label="Schedule"/,
+      `<a href="${url}"$1aria-label="Schedule"`,
+    )
+    expect(parseCompetitionsPage(linked)[0].scheduleUrl).toBe(url)
+  })
+
+  it('should ignore schedule links that are not CompetitionSuite pages', () => {
+    const linked = wixHtml.replace(
+      /<button([^>]*)aria-label="Schedule"/,
+      '<a href="https://docs.google.com/document/d/x"$1aria-label="Schedule"',
+    )
+    expect(parseCompetitionsPage(linked)[0].scheduleUrl).toBeNull()
+  })
+
+  it('should return no events for a page with neither layout', () => {
+    expect(parseCompetitionsPage('<html><body><p>Coming soon</p></body></html>')).toEqual([])
+  })
+})
+
 describe('parseCompetitionsPage', () => {
   const events = parseCompetitionsPage(competitionsHtml)
 

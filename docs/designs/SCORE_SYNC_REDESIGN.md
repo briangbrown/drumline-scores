@@ -508,6 +508,7 @@ What the code does where it differs from, or adds to, the sections above.
 - **Validation changes:** Gate 1 rejects a recap with no classes. Gate 5 (duplicate date) is now a warning, because two shows on one date are legitimate.
 - **Publish failures** leave the import in place; the next pass publishes it. A single run (not a session) fails if it ends with unpublished changes.
 - **Issues** are deduplicated against open `score-pipeline` issues by title (`reportFailureOnce`).
+- **RMPA's site moved to Wix (2026).** The competitions list is now `www.rmpa.org/competition`; `parseCompetitionsPage` reads both layouts. Only entries with a Schedule button count as RMPA shows (the WGI regional listed alongside has none). A page that lists no events for the season is treated as unreadable, so the session falls back rather than skipping the night. As of December 2026 the Schedule buttons have no links and the new scores page lists no recaps, so the scores-page parser is unverified against the new site until the first 2027 recap is posted.
 
 ## Migration
 

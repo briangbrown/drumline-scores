@@ -282,7 +282,15 @@ type SessionReport = {
 async function loadEventPlan(deps: SyncDeps, eventDate: string): Promise<EventPlan | null> {
   let events: Array<CompetitionEvent>
   try {
-    events = parseCompetitionsPage(await deps.site.fetchCompetitionsPage()).filter((e) => e.date === eventDate)
+    const all = parseCompetitionsPage(await deps.site.fetchCompetitionsPage())
+    // No events at all for this season means the page layout changed (RMPA
+    // rebuilt its site in 2026), not that there is no show: treat it as
+    // unreadable so the session falls back instead of skipping the night.
+    if (!all.some((e) => e.date.slice(0, 4) === eventDate.slice(0, 4))) {
+      deps.log(`Competitions page lists no ${eventDate.slice(0, 4)} events; treating it as unreadable`)
+      return null
+    }
+    events = all.filter((e) => e.date === eventDate)
   } catch (err) {
     deps.log(`Could not read the competitions page: ${errorMessage(err)}`)
     return null
