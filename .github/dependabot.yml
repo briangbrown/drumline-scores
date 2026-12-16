@@ -10,6 +10,10 @@ updates:
     commit-message:
       prefix: chore(deps)
     groups:
+      # vitest and @vitest/* pin each other as exact peers, so they must move
+      # together or `npm ci` fails with ERESOLVE. Listed first so it wins.
+      vitest:
+        patterns: ['vitest', '@vitest/*']
       # Batch routine bumps into one PR; majors still get their own PRs.
       npm-minor-and-patch:
         update-types: [minor, patch]
