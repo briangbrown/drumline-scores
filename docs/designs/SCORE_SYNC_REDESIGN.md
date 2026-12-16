@@ -1,6 +1,6 @@
 # Score Sync Redesign — Design Document
 
-**Status:** Proposal
+**Status:** Implemented (December 2026). See [Implementation notes](#implementation-notes) for where the code differs from the original proposal.
 **Replaces:** the multi-workflow pipeline described in [`AUTO_SCORE_PIPELINE.md`](AUTO_SCORE_PIPELINE.md)
 
 ## Summary
@@ -229,13 +229,15 @@ session():
   else:
     windowStart ← 4:00 PM MT; windowEnd ← 11:30 PM MT     # schedule missing or unparseable
 
-  if windowStart > now + 90 min: exit      # a later trigger will cover it
+  if windowStart > now + 3 h: syncOnce(); exit     # a later trigger will cover it
+  if windowEnd < now: syncOnce(); exit             # window already over
   sleep until windowStart
 
   loop every 150 s until (now ≥ windowEnd) or (runtime ≥ 5 h 40 m):
     changed ← syncOnce()
-    if a recap dated today was imported after the final retreat:
-      keep polling for a 20 min cool-down (quick corrections), then exit
+    if a recap dated today was imported after the final retreat,
+       now ≥ final retreat + 90 min, and nothing for today changed in 20 min:
+      exit
     every 30 min: re-read the schedule; move windowEnd later if the retreat moved
 
   if windowEnd reached and no recap dated today was imported:
@@ -252,7 +254,7 @@ session():
 Three show-night triggers (11:47 AM, 3:47 PM, 6:47 PM MT) cover the observed retreat range (12:45 PM Regional A to 8:07 PM finals), even if each fires up to an hour late:
 
 - **Early Regional A retreat (12:45–1:45 PM):** the 11:47 trigger opens a session; the run limit ends it mid-evening, and the 3:47 or 6:47 trigger continues through the final retreat.
-- **Typical show (final retreat 5–7 PM):** the 11:47 trigger exits at once (window more than 90 min away); the 3:47 trigger sleeps until the window and polls through the evening.
+- **Typical show (final retreat 5–7 PM):** the 11:47 trigger syncs once and exits (window more than 3 h away); the 3:47 trigger sleeps until the window and polls through the evening.
 - **Late finals (8:07 PM retreat):** the 6:47 trigger covers it, finishing by about 11:30 PM.
 
 A session limits itself to 5 h 40 m, under GitHub's 6-hour job limit. `timeout-minutes: 350` is the hard stop.
@@ -493,12 +495,29 @@ Layers 1–3 run in `npm test` and the coverage workflow. The season replay must
 
 ---
 
+## Implementation notes
+
+What the code does where it differs from, or adds to, the sections above.
+
+- **Modules:** `cli/sync.ts` (entry point and real fetch/publish wiring), `sync.ts` (sync pass and session loop, all I/O injected), `session.ts` (window and done rules), `time.ts` (America/Denver conversions), `store.ts` (disk store), `importShow.ts` (import logic shared with `src/import.ts`), `publish.ts` (git + `gh`), `commitMessage.ts`. The simulation lives in `src/pipeline/simulation/`.
+- **Early exit is 3 hours, not 90 minutes,** and every early exit still runs one sync pass. Show-night triggers are 3–4 hours apart, so a 90-minute threshold left gaps; the extra pass catches corrections to earlier shows, such as Friday Prelims fixed on Saturday afternoon (found by the 2025 replay).
+- **Done rule:** a recap with tonight's date imported after the final retreat, at least 90 minutes past the final retreat, and 20 minutes with no change to tonight's shows. The 90-minute settle keeps the session alive for a second same-date recap (virtual plus live, or Prelims plus Finals on one day).
+- **Shows are keyed by the parsed show id,** not by URL. A recap whose hash is already known but whose URL is new only records the URL (`source-url` change, no re-import). This also backfills 2026 URLs on the first live pass, so migration step 1 was not needed.
+- **Recent scope:** during a session only recaps dated from 7 days before to 1 day after the event are re-fetched, plus any URL not yet seen. The daily catch-up and manual runs fetch everything.
+- **Shrink guard:** a recap with fewer classes than the stored show is not imported; a "Recap lost classes" issue is filed instead.
+- **Validation changes:** Gate 1 rejects a recap with no classes. Gate 5 (duplicate date) is now a warning, because two shows on one date are legitimate.
+- **Publish failures** leave the import in place; the next pass publishes it. A single run (not a session) fails if it ends with unpublished changes.
+- **Issues** are deduplicated against open `score-pipeline` issues by title (`reportFailureOnce`).
+
 ## Migration
 
-1. **Backfill `sourceUrl`** into `public/data/2026/season.json` (extend `backfillHashes.ts` to match `rmpa.org/scores` entries by date). Without it, the first sync re-imports every 2026 show once — harmless, but noisy.
+1. ~~**Backfill `sourceUrl`**~~ Not needed (see Implementation notes).
+   Original step: **Backfill `sourceUrl`** into `public/data/2026/season.json` (extend `backfillHashes.ts` to match `rmpa.org/scores` entries by date). Without it, the first sync re-imports every 2026 show once — harmless, but noisy.
 2. **Land `sync.ts`, `publish.ts` and `score-sync.yml`** in one PR, with the unit tests, both season replays and the fault scenarios from the [Testing plan](#testing-plan) passing. Then run the Layer 4 live checks.
 3. **Delete the old workflows and modules** in the same PR, or a follow-up once a dispatch run has passed.
 4. **Update docs:** rewrite `AUTO_SCORE_PIPELINE.md` to describe this design (or replace it with this file), update `src/pipeline/README.md` and `docs/ARCHITECTURE.md`.
+Steps 2–4 are done. Step 5 and the Layer 4 live checks remain.
+
 5. **Narrow `PIPELINE_PAT`** to `contents` and `pull-requests` (manual step for the repo owner).
 
 The first real test is the first show night of the 2027 season. A dry run on a February 2027 Friday with `mode: session` would exercise the schedule parsing before then.

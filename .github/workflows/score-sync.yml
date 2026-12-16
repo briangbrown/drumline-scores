@@ -1,0 +1,84 @@
+name: 'Pipeline: Score Sync'
+
+# One workflow for the whole score pipeline. See
+# docs/designs/SCORE_SYNC_REDESIGN.md and src/pipeline/README.md.
+#
+# The month field (2-4) limits the season triggers to February–April, so
+# nothing runs off-season and no workflow ever needs enabling or disabling.
+# The replay tests read the crons below; keep the SYNC_SESSION expression and
+# the keepalive `if:` in step with them.
+
+on:
+  schedule:
+    # Show-night sessions, Fri + Sat. Off-the-hour minutes dodge GitHub's
+    # top-of-hour scheduling backlog.
+    - cron: '47 11,15,18 * 2-4 5,6'
+      timezone: America/Denver
+    # Daily catch-up for late posts and corrections.
+    - cron: '23 12 * 2-4 *'
+      timezone: America/Denver
+    # Keepalive, year-round: stops GitHub disabling this workflow after 60
+    # days without repository activity.
+    - cron: '11 9 1 * *'
+      timezone: America/Denver
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'once = one sync pass; session = show-night session'
+        type: choice
+        options: [once, session]
+        default: once
+      dry_run:
+        description: 'Print commits and issues instead of creating them'
+        type: boolean
+        default: false
+      now:
+        description: 'Pretend the run starts at this ISO time (testing only)'
+        type: string
+        default: ''
+
+concurrency:
+  group: score-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.event.schedule != '11 9 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          token: ${{ secrets.PIPELINE_PAT }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: npm
+
+      - run: npm ci
+
+      - name: Sync scores
+        run: npx tsx src/pipeline/cli/sync.ts
+        env:
+          GH_TOKEN: ${{ secrets.PIPELINE_PAT }}
+          PIPELINE_ISSUE_ASSIGNEE: ${{ secrets.PIPELINE_ISSUE_ASSIGNEE }}
+          # Inputs go through env, not the command line, so free text in
+          # `now` can never be interpreted by the shell.
+          SYNC_SESSION: ${{ (github.event.schedule == '47 11,15,18 * 2-4 5,6' || inputs.mode == 'session') && '1' || '' }}
+          SYNC_DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+          SYNC_NOW: ${{ inputs.now }}
+
+  keepalive:
+    if: github.event.schedule == '11 9 1 * *'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Re-enable this workflow
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/score-sync.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}

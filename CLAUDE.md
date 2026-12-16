@@ -7,9 +7,9 @@ For the full design document (personas, scoring model, data architecture, parsin
 For the system overview (directory structure, data flow, module responsibilities) see **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)**. **Update ARCHITECTURE.md when adding modules, changing data flow, or restructuring directories.**
 
 **Documentation check:** After any code change, review whether the following docs need updates before committing:
-- **[`docs/designs/AUTO_SCORE_PIPELINE.md`](docs/designs/AUTO_SCORE_PIPELINE.md)** — pipeline design, workflow descriptions, cron schedules, billing estimates, state file schemas
+- **[`docs/designs/SCORE_SYNC_REDESIGN.md`](docs/designs/SCORE_SYNC_REDESIGN.md)** — score sync design, workflow triggers, session rules, cost, testing plan (supersedes `AUTO_SCORE_PIPELINE.md`)
 - **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** — module list, data flow, directory structure
-- **[`src/pipeline/README.md`](src/pipeline/README.md)** — operator guide, workflow table, troubleshooting, DST handling
+- **[`src/pipeline/README.md`](src/pipeline/README.md)** — operator guide, triggers, dry runs, troubleshooting
 - **This file (`CLAUDE.md`)** — development commands, code style, domain guidance
 
 ---

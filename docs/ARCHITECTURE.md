@@ -31,6 +31,13 @@ drumline-scores/
 │   ├── parser.ts               # CompetitionSuite HTML → ShowData parser
 │   ├── ensemble-registry.ts    # Ensemble matching + location normalization
 │   ├── import.ts               # CLI tool: HTML → JSON (writes to public/data/)
+│   ├── pipeline/               # Automated score sync (see src/pipeline/README.md)
+│   │   ├── cli/sync.ts         # Entry point run by .github/workflows/score-sync.yml
+│   │   ├── sync.ts             # Sync pass + show-night session loop (I/O injected)
+│   │   ├── session.ts, time.ts # Session window rules, America/Denver time helpers
+│   │   ├── store.ts, importShow.ts, publish.ts  # Disk import, shared import logic, git/gh publish
+│   │   ├── scrapeScores.ts, scrapeSchedule.ts, validate.ts, reportIssue.ts
+│   │   └── simulation/         # Virtual clock + simulated sites; season replay and fault tests
 │   ├── data.ts                 # Client-side data loading (fetch + cache)
 │   ├── router.ts               # Hash-based client-side router
 │   ├── main.tsx                # React entry point (StrictMode)
@@ -77,7 +84,8 @@ drumline-scores/
 HTML recap files (data/scores/<year>/)
         │
         ▼
-   Import CLI (src/import.ts)          ← runs locally via `npx tsx`
+   Import CLI (src/import.ts)          ← runs locally via `npx tsx`, or
+   Score sync (src/pipeline/)          ← score-sync.yml: fetches rmpa.org recaps, imports, merges a PR
         │
         ▼
    JSON files (public/data/<year>/)    ← committed to repo, served as static assets
@@ -96,12 +104,12 @@ HTML recap files (data/scores/<year>/)
 
 | Directory | Purpose | Served to clients? | Git-tracked? |
 |---|---|---|---|
-| `data/` | Source HTML files, JS reference definitions, pipeline state | No | Yes |
+| `data/` | Source HTML files, JS reference definitions | No | Yes |
 | `public/data/` | Import tool output (JSON consumed by the app) | Yes | Yes |
 
 The import CLI reads from `data/scores/` and writes to `public/data/`. Vite serves everything in `public/` as static assets at the root path. The client fetches JSON from `/data/<year>/season.json`, etc.
 
-**Which directory to use:** If the browser needs to fetch the file at runtime, it goes in `public/data/`. Everything else — raw input data (HTML recaps), reference definitions, pipeline state — goes in `data/`. When in doubt, keep it out of `public/`; moving a file into `public/` later is easy, but removing a previously-served file is a breaking change.
+**Which directory to use:** If the browser needs to fetch the file at runtime, it goes in `public/data/`. Everything else — raw input data (HTML recaps) and reference definitions — goes in `data/`. When in doubt, keep it out of `public/`; moving a file into `public/` later is easy, but removing a previously-served file is a breaking change.
 
 ---
 

@@ -1,5 +1,7 @@
 # Automated Score Ingestion Pipeline — Design Document
 
+> **Superseded (December 2026).** This pipeline was replaced by the single `score-sync.yml` workflow. See [`SCORE_SYNC_REDESIGN.md`](SCORE_SYNC_REDESIGN.md) for the current design and [`src/pipeline/README.md`](../../src/pipeline/README.md) for the operator guide. This document is kept for history; its workflows, `poll-state.json` and dynamic cron no longer exist.
+
 ## Overview
 
 Fully automated pipeline that detects when new RMPA scores are posted, downloads and parses them, validates the data, and commits directly to `main` for automatic deployment via Cloudflare Pages. No admin UI required.
