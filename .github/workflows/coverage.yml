@@ -7,11 +7,13 @@ on:
       - "src/**"
       - "*.config.ts"
       - "package.json"
+      - "package-lock.json"
   pull_request:
     paths:
       - "src/**"
       - "*.config.ts"
       - "package.json"
+      - "package-lock.json"
 
 jobs:
   coverage:
